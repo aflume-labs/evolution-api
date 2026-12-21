@@ -22,7 +22,7 @@ bash validation/verify.sh
 ```
 
 The smoke tests use temporary PostgreSQL and Redis containers on an internal network.
-They check the license gate, HTTP authentication, Manager assets, number resolution and session pause and resume across container replacement.
+They check the installed Baileys version, authenticated media proxies, reconnect timing, stale socket events, the license gate, HTTP authentication, Manager assets, number resolution and session pause and resume across container replacement.
 The synthetic fixtures are for offline tests only. Register your own instance as described under License Activation below.
 
 ## Releases
@@ -30,7 +30,7 @@ The synthetic fixtures are for offline tests only. Register your own instance as
 [GitHub Actions](https://github.com/aflume-labs/evolution-api/actions/workflows/publish.yml) builds on GitHub-hosted runners on changes to `aflume` or manual dispatch.
 Only an image that passes verification is pushed to `ghcr.io/aflume-labs/evolution-api:sha-<full-commit>`.
 Use the immutable `ghcr.io/aflume-labs/evolution-api@sha256:…` reference from the job summary for deployment.
-This workflow has no deployment credentials.
+This workflow has no deployment credentials. See the [rollout and rollback guide](ROLLBACK.md).
 
 The image requires PostgreSQL, `DATABASE_CONNECTION_URI` and a unique `AUTHENTICATION_API_KEY` at runtime.
 Keep secrets outside source control. Back up your database before upgrading. Startup applies pending PostgreSQL migrations.

@@ -3,6 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 image="${EVOLUTION_VALIDATION_IMAGE:?Set EVOLUTION_VALIDATION_IMAGE to the local candidate}"
 docker image inspect "$image" >/dev/null
+bash verify-baileys.sh
 network="evolution-smoke-$$-$RANDOM"
 api="$network-api"
 postgres="$network-postgres"

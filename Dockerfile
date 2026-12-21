@@ -9,8 +9,6 @@ COPY prisma ./prisma
 COPY runWithProvider.js ./
 RUN DATABASE_PROVIDER=postgresql npm run db:generate
 COPY src ./src
-ARG LICENSE_ENDPOINT_ENCODED
-ARG LICENSE_ENDPOINT_XOR_KEY
 RUN --network=none NODE_OPTIONS="--max-old-space-size=2048" npm run build
 
 COPY .env.example ./

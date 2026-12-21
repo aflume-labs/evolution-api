@@ -32,6 +32,7 @@ jobs:
           docker build --platform linux/amd64 \
             --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=2.4.0-rc2-rc14-${GITHUB_SHA:0:12}" \
             --tag "$EVOLUTION_VALIDATION_IMAGE" .
           docker image inspect --format '{{.Id}}' "$EVOLUTION_VALIDATION_IMAGE" > "$RUNNER_TEMP/candidate-id"
       - name: Verify the candidate in isolation
