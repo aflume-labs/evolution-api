@@ -101,6 +101,9 @@ export class WebhookController extends EventController implements EventControlle
       server_url: serverUrl,
       apikey: apiKey,
     };
+    // The log keeps the delivery without its apikey: the instance token authenticates the API.
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { apikey, ...loggedData } = webhookData;
 
     if (local && instance?.enabled) {
       if (Array.isArray(webhookLocal) && webhookLocal.includes(we)) {
@@ -116,7 +119,7 @@ export class WebhookController extends EventController implements EventControlle
           const logData = {
             local: `${origin}.sendData-Webhook`,
             url: baseURL,
-            ...webhookData,
+            ...loggedData,
           };
 
           this.logger.log(logData);
@@ -172,7 +175,7 @@ export class WebhookController extends EventController implements EventControlle
           const logData = {
             local: `${origin}.sendData-Webhook-Global`,
             url: globalURL,
-            ...webhookData,
+            ...loggedData,
           };
 
           this.logger.log(logData);

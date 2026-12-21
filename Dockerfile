@@ -1,73 +1,38 @@
-FROM node:24-alpine AS builder
-
-RUN apk update && \
-    apk add --no-cache git ffmpeg wget curl bash openssl
-
-LABEL version="2.3.1" description="Api to control whatsapp features through http requests." 
-LABEL maintainer="Davidson Gomes" git="https://github.com/DavidsonGomes"
-LABEL contact="contato@evolution-api.com"
-
+FROM node@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS base
 WORKDIR /evolution
 
-COPY ./package*.json ./
-COPY ./tsconfig.json ./
-COPY ./tsup.config.ts ./
-COPY ./patches ./patches
-
-RUN npm ci --silent
-
-RUN npx patch-package
-
-COPY ./src ./src
-COPY ./public ./public
-COPY ./prisma ./prisma
-COPY ./manager ./manager
-COPY ./.env.example ./.env
-COPY ./runWithProvider.js ./
-
-COPY ./Docker ./Docker
-
-RUN chmod +x ./Docker/scripts/* && dos2unix ./Docker/scripts/*
-
-RUN ./Docker/scripts/generate_database.sh
-
-# Licensing endpoint is XOR-encoded into the bundle by tsup `define`. Pass the
-# pair via build-args (NEVER as runtime env vars) to keep the URL out of the
-# compiled JavaScript as a plain literal. Generate them with
-# `node tools/encode-url.js <url>`. Leaving them empty is OK for non-release
-# builds — the dev fallback in src/licensing/endpoint.ts kicks in.
+FROM base AS builder
+RUN apk add --no-cache git ffmpeg wget curl bash openssl
+COPY package.json package-lock.json tsconfig.json tsup.config.ts ./
+RUN npm ci --no-audit --no-fund
+COPY prisma ./prisma
+COPY runWithProvider.js ./
+RUN DATABASE_PROVIDER=postgresql npm run db:generate
+COPY src ./src
 ARG LICENSE_ENDPOINT_ENCODED
 ARG LICENSE_ENDPOINT_XOR_KEY
-ENV LICENSE_ENDPOINT_ENCODED=${LICENSE_ENDPOINT_ENCODED}
-ENV LICENSE_ENDPOINT_XOR_KEY=${LICENSE_ENDPOINT_XOR_KEY}
+RUN --network=none NODE_OPTIONS="--max-old-space-size=2048" npm run build
 
-RUN NODE_OPTIONS="--max-old-space-size=2048" npm run build
+COPY .env.example ./
+RUN awk -F= '/^[A-Z0-9_]+=/ && ($1 ~ /_PREFIX_KEY$/ || $1 !~ /(PASSWORD|TOKEN|KEY|SECRET|URI)/)' .env.example > .env
 
-FROM node:24-alpine AS final
+FROM base AS assets
+COPY manager/dist ./manager/dist
+COPY public ./public
+COPY localize-manager-assets.mjs ./
+COPY manager-assets ./manager-assets
+RUN --network=none node localize-manager-assets.mjs manager/dist public manager-assets
 
-RUN apk update && \
-    apk add tzdata ffmpeg bash openssl
-
-ENV TZ=America/Sao_Paulo
-ENV DOCKER_ENV=true
-
-WORKDIR /evolution
-
-COPY --from=builder /evolution/package.json ./package.json
-COPY --from=builder /evolution/package-lock.json ./package-lock.json
-
+FROM base AS runtime
+RUN apk add --no-cache tzdata ffmpeg bash openssl
+ENV TZ=America/Sao_Paulo DOCKER_ENV=true DATABASE_PROVIDER=postgresql
 COPY --from=builder /evolution/node_modules ./node_modules
 COPY --from=builder /evolution/dist ./dist
 COPY --from=builder /evolution/prisma ./prisma
-COPY --from=builder /evolution/manager ./manager
-COPY --from=builder /evolution/public ./public
-COPY --from=builder /evolution/.env ./.env
-COPY --from=builder /evolution/Docker ./Docker
-COPY --from=builder /evolution/runWithProvider.js ./runWithProvider.js
-COPY --from=builder /evolution/tsup.config.ts ./tsup.config.ts
-
-ENV DOCKER_ENV=true
-
+COPY --from=builder /evolution/.env ./
+COPY --from=assets /evolution/manager ./manager
+COPY --from=assets /evolution/public ./public
+COPY package.json package-lock.json runWithProvider.js license-bootstrap.mjs ./
+COPY LICENSE NOTICE TRADEMARKS.md ./
 EXPOSE 8080
-
-ENTRYPOINT ["/bin/bash", "-c", ". ./Docker/scripts/deploy_database.sh && npm run start:prod" ]
+ENTRYPOINT ["/bin/bash", "-ec", ": \"${AUTHENTICATION_API_KEY:?required}\" \"${DATABASE_CONNECTION_URI:?required}\"; test \"$DATABASE_PROVIDER\" = postgresql; npm run db:deploy; node ./license-bootstrap.mjs; exec npm run start:prod"]

@@ -270,7 +270,7 @@ export class WAMonitoringService {
     }
   }
 
-  private async setInstance(instanceData: InstanceDto) {
+  private async setInstance(instanceData: InstanceDto & { pausedAt?: Date; pauseReason?: string }) {
     const instance = channelController.init(instanceData, {
       configService: this.configService,
       eventEmitter: this.eventEmitter,
@@ -293,6 +293,14 @@ export class WAMonitoringService {
       ownerJid: instanceData.ownerJid,
     });
 
+    // Registered before it connects: a boot connects the fleet through the tunnel gate
+    // (reconnectPolicy), so the last sessions wait about a minute for their slot.
+    this.waInstances[instanceData.instanceName] = instance;
+    if (instanceData.pausedAt && 'restorePause' in instance) {
+      instance.restorePause(instanceData.pausedAt, instanceData.pauseReason as 'route_parked' | 'proxy_outage_paused');
+      return;
+    }
+
     if (
       instanceData.connectionStatus === 'open' ||
       instanceData.connectionStatus === 'connecting' ||
@@ -301,14 +309,13 @@ export class WAMonitoringService {
       this.logger.info(
         `Auto-connecting instance "${instanceData.instanceName}" (status: ${instanceData.connectionStatus})`,
       );
-      await instance.connectToWhatsapp();
+      if ('connectOnBoot' in instance) await instance.connectOnBoot();
+      else await instance.connectToWhatsapp();
     } else {
       this.logger.info(
         `Skipping auto-connect for instance "${instanceData.instanceName}" (status: ${instanceData.connectionStatus || 'close'})`,
       );
     }
-
-    this.waInstances[instanceData.instanceName] = instance;
   }
 
   private async loadInstancesFromRedis() {
@@ -333,6 +340,8 @@ export class WAMonitoringService {
             number: instanceData.number,
             businessId: instanceData.businessId,
             connectionStatus: instanceData.connectionStatus as any, // Pass connection status
+            pausedAt: instanceData.pausedAt,
+            pauseReason: instanceData.pauseReason,
           };
 
           this.setInstance(instance);
@@ -363,6 +372,8 @@ export class WAMonitoringService {
           businessId: instance.businessId,
           ownerJid: instance.ownerJid,
           connectionStatus: instance.connectionStatus as any, // Pass connection status
+          pausedAt: instance.pausedAt,
+          pauseReason: instance.pauseReason,
         });
       }),
     );
@@ -388,6 +399,8 @@ export class WAMonitoringService {
           token: instance.token,
           businessId: instance.businessId,
           connectionStatus: instance.connectionStatus as any, // Pass connection status
+          pausedAt: instance.pausedAt,
+          pauseReason: instance.pauseReason,
         });
       }),
     );

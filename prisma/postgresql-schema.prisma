@@ -64,6 +64,8 @@ model Instance {
   id                      String                   @id @default(cuid())
   name                    String                   @unique @db.VarChar(255)
   connectionStatus        InstanceConnectionStatus @default(open)
+  pausedAt                DateTime?                @db.Timestamptz(3)
+  pauseReason             String?                  @db.VarChar(32)
   ownerJid                String?                  @db.VarChar(100)
   profileName             String?                  @db.VarChar(100)
   profilePicUrl           String?                  @db.VarChar(500)

@@ -85,8 +85,18 @@ import { createId as cuid } from '@paralleldrive/cuid2';
 import { Instance, Message } from '@prisma/client';
 import { createJid } from '@utils/createJid';
 import { fetchLatestWaWebVersion } from '@utils/fetchLatestWaWebVersion';
-import { makeProxyAgent, makeProxyAgentUndici } from '@utils/makeProxyAgent';
+import { makeProxyAgent } from '@utils/makeProxyAgent';
 import { getOnWhatsappCache, saveOnWhatsappCache } from '@utils/onWhatsappCache';
+import {
+  type CloseKind,
+  type SessionPause,
+  closeKind,
+  PARK_AFTER_FAILURES,
+  parkedRetryDelay,
+  reconnectDelay,
+  TunnelBusyError,
+  tunnelGate,
+} from '@utils/reconnectPolicy';
 import { status } from '@utils/renderStatus';
 import { sendTelemetry } from '@utils/sendTelemetry';
 import useMultiFileAuthStatePrisma from '@utils/use-multi-file-auth-state-prisma';
@@ -236,6 +246,27 @@ function normalizeListType(listMessage?: proto.Message.IListMessage | null): voi
   }
 }
 
+// Raw transport and proxy errors can carry request headers or credentials.
+function describeError(error: unknown) {
+  return error instanceof Error
+    ? { name: error.name, message: error.message, stack: error.stack }
+    : { message: String(error) };
+}
+
+type SessionScope = {
+  active: boolean;
+  writes: Promise<void>;
+  reconnectTimer?: ReturnType<typeof setTimeout>;
+};
+
+// The close a connection update reports: Baileys' status code, its error message and when
+// the socket closed. A reconnect publishes nothing at the close itself.
+type CloseReport = {
+  disconnectionReasonCode?: number;
+  disconnectionReason?: string;
+  disconnectionAt: string;
+};
+
 export class BaileysStartupService extends ChannelStartupService {
   private messageProcessor = new BaileysMessageProcessor();
 
@@ -264,6 +295,213 @@ export class BaileysStartupService extends ChannelStartupService {
   private isDeleting = false; // Flag to prevent reconnection during deletion
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private eventProcessingQueue: Promise<void> = Promise.resolve();
+  private sessionScope?: SessionScope;
+  private reconnectAttempts = 0;
+  // Refused or broken proxies in a row since the session last opened, and whether they parked it.
+  private proxyFailures = 0;
+  private parked = false;
+  private pause: SessionPause | null = null;
+  private resumePending?: symbol;
+  // The close of a 515 restart, told with the connection update of the socket it opens at once.
+  private reconnectClose: CloseReport | null = null;
+
+  private reconnectDelay(kind: CloseKind): number {
+    if (kind === 'restart') return 0;
+    const attempts = this.reconnectAttempts ?? 0;
+    this.reconnectAttempts = attempts + 1;
+    return reconnectDelay(kind, attempts);
+  }
+
+  // Only a successful connection, a new route or an explicit resume clears a park.
+  private resetReconnect(): void {
+    this.reconnectAttempts = 0;
+    this.proxyFailures = 0;
+    this.parked = false;
+  }
+
+  // The wait of a requested tunnel for its slot in the gate's request line; a request that
+  // would wait longer than the gate allows is refused with when to come back (HTTP 429).
+  private requestTunnel(): number {
+    const admission = tunnelGate.admit(this.instance.name, 'request');
+    if (!admission.admitted) throw new TunnelBusyError(admission.wait);
+    return admission.wait;
+  }
+
+  // Consumers need the next retry time to distinguish a transient close from a rejected session.
+  private publishReconnecting(close: CloseReport | null, delay: number): void {
+    this.publishConnectionEvent(Events.CONNECTION_UPDATE, {
+      instance: this.instance.name,
+      state: 'connecting',
+      statusReason: this.stateConnection.statusReason ?? 200,
+      ...close,
+      reconnectAt: new Date(Date.now() + delay).toISOString(),
+      ...(this.parked ? { parked: true } : {}),
+    });
+  }
+
+  // Report each failed retry so consumers can track a parked session through an outage.
+  private park(scope: SessionScope, kind: CloseKind, close: CloseReport): void {
+    const first = !this.parked;
+    this.parked = true;
+    const delay = parkedRetryDelay();
+    this.publishConnectionEvent(Events.CONNECTION_UPDATE, {
+      instance: this.instance.name,
+      ...this.stateConnection,
+      ...close,
+      reconnectAt: new Date(Date.now() + delay).toISOString(),
+      parked: true,
+    });
+    const entry = {
+      event: 'session_parked',
+      message: first ? 'Session parked after repeated proxy failures' : 'Parked session failed again',
+      instanceName: this.instance.name,
+      failures: this.proxyFailures,
+      kind,
+      retryInSeconds: Math.round(delay / 1000),
+    };
+    if (first) this.logger.error(entry);
+    else this.logger.warn(entry);
+    this.scheduleReconnect(scope, kind, delay);
+  }
+
+  private scheduleReconnect(scope: SessionScope, kind: CloseKind, delay: number): void {
+    clearTimeout(scope.reconnectTimer);
+    scope.reconnectTimer = setTimeout(() => this.admitReconnect(scope, kind), delay);
+  }
+
+  // The reconnect asks the fleet gate first: a full hourly cap or an open fleet breaker sends it
+  // back to wait, and an admitted one opens at its slot.
+  private admitReconnect(scope: SessionScope, kind: CloseKind): void {
+    if (!this.isCurrent(scope)) return;
+    const admission = tunnelGate.admit(this.instance.name, kind === 'restart' ? 'restart' : 'reconnect');
+    if (admission.reason === 'instance_cap' || admission.reason === 'fleet_breaker') {
+      this.logger.warn({
+        message: 'Reconnect held back by the tunnel gate',
+        instanceName: this.instance.name,
+        reason: admission.reason,
+        waitSeconds: Math.round(admission.wait / 1000),
+      });
+      this.publishReconnecting(null, admission.wait);
+    }
+    const reconnect = () =>
+      void this.enqueueLifecycle(async () => {
+        if (this.isCurrent(scope)) await this.createClient(this.phoneNumber);
+      }).catch((error: unknown) =>
+        this.logger.error({
+          message: 'Scheduled reconnect failed',
+          instanceName: this.instance.name,
+          error: describeError(error),
+        }),
+      );
+    clearTimeout(scope.reconnectTimer);
+    if (!admission.admitted) scope.reconnectTimer = setTimeout(() => this.admitReconnect(scope, kind), admission.wait);
+    else if (admission.wait > 0) scope.reconnectTimer = setTimeout(reconnect, admission.wait);
+    else reconnect();
+  }
+
+  // Backoff belongs to the old route. Preserve any open or connecting socket.
+  public async setProxy(data: Parameters<ChannelStartupService['setProxy']>[0]): Promise<void> {
+    const before = { ...this.localProxy };
+    await super.setProxy(data);
+    const fields = ['enabled', 'host', 'port', 'protocol', 'username', 'password'] as const;
+    if (fields.every((field) => before[field] === this.localProxy[field])) return;
+    await this.enqueueLifecycle(async () => {
+      const scope = this.sessionScope;
+      if (!scope || !this.isCurrent(scope) || this.stateConnection.state !== 'close') return;
+      const parked = this.parked;
+      this.resetReconnect();
+      tunnelGate.forgetTunnels(this.instance.name);
+      const delay = this.reconnectDelay('ordinary');
+      this.logger.info({
+        message: 'Session reconnects through its new proxy',
+        instanceName: this.instance.name,
+        parked,
+      });
+      this.publishReconnecting(null, delay);
+      this.scheduleReconnect(scope, 'ordinary', delay);
+    });
+  }
+
+  private closeReport(lastDisconnect: ConnectionState['lastDisconnect']): CloseReport {
+    const error = lastDisconnect?.error as Boom | undefined;
+    const code = error?.output?.statusCode;
+    const at = lastDisconnect?.date instanceof Date ? lastDisconnect.date : new Date();
+    return {
+      ...(Number.isInteger(code) ? { disconnectionReasonCode: code } : {}),
+      ...(error?.message ? { disconnectionReason: String(error.message).slice(0, 200) } : {}),
+      disconnectionAt: at.toISOString(),
+    };
+  }
+
+  private enqueueLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+    const result = this.eventProcessingQueue.then(operation);
+    // The caller receives and reports the failure; the queue only keeps running.
+    this.eventProcessingQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  private isCurrent(scope: SessionScope): boolean {
+    return scope.active && this.sessionScope === scope;
+  }
+
+  private async retireSession(closeReason?: Error): Promise<void> {
+    const scope = this.sessionScope;
+    if (!scope?.active) return;
+    scope.active = false;
+    this.stateConnection = { state: 'close' };
+    clearTimeout(scope.reconnectTimer);
+    if (closeReason) this.client?.end(closeReason);
+    // scopeAuthState reports failed writes; replacement only waits for them to settle.
+    await Promise.allSettled([scope.writes]);
+  }
+
+  private scopeAuthState(auth: Awaited<ReturnType<BaileysStartupService['defineAuthState']>>, scope: SessionScope) {
+    const write = (operation: () => Promise<void>): Promise<void> => {
+      if (!scope.active) return Promise.resolve();
+      const result = scope.writes.then(operation);
+      scope.writes = result;
+      void result.catch((error: unknown) => {
+        this.logger.error({ message: 'Auth persistence failed', instanceName: this.instance.name, error: describeError(error) });
+        void this.enqueueLifecycle(async () => {
+          if (!this.isCurrent(scope)) return;
+          await this.retireSession(new Error('Auth persistence failed'));
+          this.instance.qrcode = { count: 0 };
+          await this.prismaRepository.instance.update({
+            where: { id: this.instanceId },
+            data: { connectionStatus: 'close' },
+          });
+          this.publishConnectionEvent(Events.CONNECTION_UPDATE, {
+            instance: this.instance.name,
+            ...this.stateConnection,
+          });
+        }).catch((error: unknown) =>
+          this.logger.error({
+            message: 'Auth failure closure failed',
+            instanceName: this.instance.name,
+            error: describeError(error),
+          }),
+        );
+      });
+      return result;
+    };
+    return {
+      ...auth,
+      state: {
+        ...auth.state,
+        keys: {
+          get: auth.state.keys.get.bind(auth.state.keys),
+          set: (data: Parameters<typeof auth.state.keys.set>[0]) =>
+            write(async () => {
+              await auth.state.keys.set(data);
+            }),
+        },
+      },
+      saveCreds: () => write(() => auth.saveCreds()),
+    };
+  }
 
   // Cumulative history sync counters (reset on new sync or completion)
   private historySyncMessageCount = 0;
@@ -283,7 +521,65 @@ export class BaileysStartupService extends ChannelStartupService {
     return this.stateConnection;
   }
 
-  public async logoutInstance() {
+  public restorePause(pausedAt: Date, reason: SessionPause['reason']): void {
+    this.pause = { pausedAt, reason };
+  }
+
+  // Serialize with credentials, socket replacement and close callbacks. Persist before acknowledging
+  // either transition; a crash between clearing the hold and opening the socket resumes on boot.
+  public controlSession(action: 'pause' | 'resume', reason: SessionPause['reason']) {
+    return this.enqueueLifecycle(async () => {
+      if (this.pause && (action === 'pause' || this.pause.reason !== reason)) {
+        return { status: 'paused', ...this.pause };
+      }
+      if (action === 'pause') {
+        const pausedAt = new Date();
+        await this.prismaRepository.instance.update({
+          where: { id: this.instanceId },
+          data: { pausedAt, pauseReason: reason, connectionStatus: 'close' },
+        });
+        this.restorePause(pausedAt, reason);
+        this.resumePending = undefined;
+        waMonitor.clearDelInstanceTime(this.instance.name);
+        await this.retireSession(new Error('Session paused'));
+        this.instance.qrcode = { count: 0 };
+        this.publishConnectionEvent(Events.CONNECTION_UPDATE, {
+          instance: this.instance.name, state: 'close', pause: this.pause,
+        });
+        return { status: 'paused', ...this.pause };
+      }
+      if (!this.pause && !(this.parked && reason === 'route_parked')) return { status: 'unchanged' };
+      await this.prismaRepository.instance.update({
+        where: { id: this.instanceId },
+        data: { pausedAt: null, pauseReason: null, connectionStatus: 'connecting' },
+      });
+      await this.retireSession(new Error('Session resumed'));
+      this.pause = null;
+      this.resetReconnect();
+      this.reconnectClose = null;
+      const token = Symbol();
+      this.resumePending = token;
+      this.publishConnectionEvent(Events.CONNECTION_UPDATE, {
+        instance: this.instance.name, state: 'connecting', pause: null, reconnectAt: new Date().toISOString(),
+      });
+      // A fleet request must not wait for the last tunnel slot.
+      void this.connectOnBoot(token).catch((error: unknown) => {
+        this.logger.error({ message: 'Session resume failed', instanceName: this.instance.name, error: describeError(error) });
+      });
+      return { status: 'resumed' };
+    });
+  }
+
+  public async logoutInstance(): Promise<void> {
+    return this.enqueueLifecycle(async () => {
+      this.resumePending = undefined;
+      waMonitor.clearDelInstanceTime(this.instance.name);
+      await this.logoutSession();
+    });
+  }
+
+  private async logoutSession(): Promise<void> {
+    await this.retireSession();
     // Mark instance as deleting to prevent reconnection attempts.
     this.isDeleting = true;
     this.endSession = true;
@@ -305,8 +601,8 @@ export class BaileysStartupService extends ChannelStartupService {
       try {
         this.client.ws?.close();
         this.client.end(new Error('Instance logout'));
-      } catch {
-        // ignore — ws may already be closed
+      } catch (error) {
+        this.logger.warn({ message: 'Retired socket already closed', error });
       }
     }
 
@@ -346,6 +642,8 @@ export class BaileysStartupService extends ChannelStartupService {
       where: { id: this.instanceId },
       data: { connectionStatus: 'close' },
     });
+    this.instance.qrcode = { count: 0 };
+    this.reconnectClose = null;
   }
 
   public async getProfileName() {
@@ -381,7 +679,19 @@ export class BaileysStartupService extends ChannelStartupService {
     };
   }
 
-  private async connectionUpdate({ qr, connection, lastDisconnect }: Partial<ConnectionState>) {
+  private publishConnectionEvent(event: Events, data: object | null): void {
+    void this.sendDataWebhook(event, data).catch((error: unknown) => {
+      this.logger.error({
+        message: 'Connection event delivery failed',
+        event,
+        instanceName: this.instance.name,
+        error: describeError(error),
+      });
+    });
+  }
+
+  private async connectionUpdate({ qr, connection, lastDisconnect }: Partial<ConnectionState>, scope: SessionScope) {
+    if (!this.isCurrent(scope)) return;
     // Enhanced logging for connection updates
     const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
     this.logger.info({
@@ -396,7 +706,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
     if (qr) {
       if (this.instance.qrcode.count === this.configService.get<QrCode>('QRCODE').LIMIT) {
-        this.sendDataWebhook(Events.QRCODE_UPDATED, {
+        this.publishConnectionEvent(Events.QRCODE_UPDATED, {
           message: 'QR code limit reached, please login again',
           statusCode: DisconnectReason.badSession,
         });
@@ -409,7 +719,7 @@ export class BaileysStartupService extends ChannelStartupService {
           );
         }
 
-        this.sendDataWebhook(Events.CONNECTION_UPDATE, {
+        this.publishConnectionEvent(Events.CONNECTION_UPDATE, {
           instance: this.instance.name,
           state: 'refused',
           statusReason: DisconnectReason.connectionClosed,
@@ -418,9 +728,8 @@ export class BaileysStartupService extends ChannelStartupService {
           profilePictureUrl: this.instance.profilePictureUrl,
         });
 
-        this.endSession = true;
-
-        return this.eventEmitter.emit('no.connection', this.instance.name);
+        await this.logoutSession();
+        return;
       }
 
       this.instance.qrcode.count++;
@@ -441,16 +750,12 @@ export class BaileysStartupService extends ChannelStartupService {
         this.instance.qrcode.pairingCode = null;
       }
 
-      qrcode.toDataURL(qr, optsQrcode, (error, base64) => {
-        if (error) {
-          this.logger.error('Qrcode generate failed:' + error.toString());
-          return;
-        }
-
+      try {
+        const base64 = await qrcode.toDataURL(qr, optsQrcode);
         this.instance.qrcode.base64 = base64;
         this.instance.qrcode.code = qr;
 
-        this.sendDataWebhook(Events.QRCODE_UPDATED, {
+        this.publishConnectionEvent(Events.QRCODE_UPDATED, {
           qrcode: { instance: this.instance.name, pairingCode: this.instance.qrcode.pairingCode, code: qr, base64 },
         });
 
@@ -463,7 +768,9 @@ export class BaileysStartupService extends ChannelStartupService {
             },
           );
         }
-      });
+      } catch (error) {
+        this.logger.error({ message: 'QR code render failed', instanceName: this.instance.name, error: describeError(error) });
+      }
 
       qrcodeTerminal.generate(qr, { small: true }, (qrcode) =>
         this.logger.log(
@@ -493,15 +800,26 @@ export class BaileysStartupService extends ChannelStartupService {
       }
 
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
-      // 408 = request timeout — added per #2501 to avoid reconnect loops on
-      // transient network drops where the server returned a 408 in the close.
-      const codesToNotReconnect = [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406, 408];
+      // A 408 is a timed-out or lost connection, not a logout: reconnect with the stored
+      // credentials. Upstream (#2501) skipped it, and the skip path below logs the session out
+      // and deletes its credentials, so every network drop needed the phone to link again.
+      // Consecutive reconnects back off (reconnectDelay) instead, to avoid a tight loop.
+      const codesToNotReconnect = [DisconnectReason.loggedOut, DisconnectReason.forbidden, 402, 406];
 
       // FIX: Do not reconnect if it's the initial connection (waiting for QR code)
       // This prevents infinite loop that blocks QR code generation
-      const isInitialConnection = !this.instance.wuid && (this.instance.qrcode?.count ?? 0) === 0;
+      // Credentials WhatsApp accepted a pairing for (Baileys keeps the signed device identity as
+      // `account`) wait for no QR. A new process has no wuid until a socket opens, so without this
+      // a restart left closed every paired session whose first socket closed (a 428, say).
+      const pairedCredentials = Boolean(this.instance.authState?.state?.creds?.account);
+      const isInitialConnection =
+        !this.instance.wuid && (this.instance.qrcode?.count ?? 0) === 0 && !pairedCredentials;
 
-      if (isInitialConnection) {
+      if (
+        isInitialConnection &&
+        statusCode !== DisconnectReason.loggedOut &&
+        statusCode !== DisconnectReason.restartRequired
+      ) {
         this.logger.info('Initial connection closed, waiting for QR code generation...');
         return;
       }
@@ -516,14 +834,34 @@ export class BaileysStartupService extends ChannelStartupService {
       });
 
       if (shouldReconnect) {
-        // Add 3 second delay before reconnection to prevent rapid reconnection loops
-        this.logger.info('Reconnecting in 3 seconds...');
-        setTimeout(async () => {
-          await this.connectToWhatsapp(this.phoneNumber);
-        }, 3000);
+        const close = this.closeReport(lastDisconnect);
+        // WhatsApp asks for a restart (515) right after it accepts a pairing, and logs the new
+        // device out if the restart waits: reconnect at once, not counted as a failed close.
+        // Other closes wait a random 5 to 30 seconds, so a fleet-wide drop does not come back
+        // at once, and back off while they repeat without an open connection. A proxy that
+        // refuses the tunnel or re-signs TLS backs off from 30 seconds to 15 minutes, and
+        // parks the session after PARK_AFTER_FAILURES in a row (park): a slow retry, a
+        // matching explicit resume or a new proxy tries again.
+        const kind = closeKind(statusCode, (lastDisconnect?.error as Boom | undefined)?.message);
+        if (kind === 'throttled' && tunnelGate.refused(this.instance.name)) {
+          this.logger.warn({
+            message: 'Proxy refusals across the fleet: reconnects held back',
+            instanceName: this.instance.name,
+          });
+        }
+        if (kind === 'throttled' || kind === 'proxy_broken') this.proxyFailures++;
+        if (kind !== 'restart' && (this.parked || this.proxyFailures >= PARK_AFTER_FAILURES)) {
+          this.park(scope, kind, close);
+          return;
+        }
+        const delay = this.reconnectDelay(kind);
+        this.logger.info(`Reconnecting in ${delay / 1000} seconds...`);
+        if (kind === 'restart') this.reconnectClose = close;
+        else this.publishReconnecting(close, delay);
+        this.scheduleReconnect(scope, kind, delay);
       } else {
         this.logger.info(`Skipping reconnection for status code ${statusCode} (code is in codesToNotReconnect list)`);
-        this.sendDataWebhook(Events.STATUS_INSTANCE, {
+        this.publishConnectionEvent(Events.STATUS_INSTANCE, {
           instance: this.instance.name,
           status: 'closed',
           disconnectionAt: new Date(),
@@ -549,15 +887,23 @@ export class BaileysStartupService extends ChannelStartupService {
           );
         }
 
-        this.eventEmitter.emit('logout.instance', this.instance.name, 'inner');
-        this.client?.ws?.close();
-        this.client.end(new Error('Close connection'));
+        waMonitor.clearDelInstanceTime(this.instance.name);
+        await this.logoutSession();
+        this.publishConnectionEvent(Events.LOGOUT_INSTANCE, null);
+        if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED) this.clearCacheChatwoot();
 
-        this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
+        this.publishConnectionEvent(Events.CONNECTION_UPDATE, {
+          instance: this.instance.name,
+          ...this.stateConnection,
+          ...this.closeReport(lastDisconnect),
+        });
       }
     }
 
     if (connection === 'open') {
+      this.resetReconnect();
+      tunnelGate.sessionOpened(this.instance.name);
+      this.reconnectClose = null;
       if (!this.client?.user?.id) {
         this.logger.warn('connectionUpdate: connection open but client.user is undefined, skipping');
         return;
@@ -603,7 +949,7 @@ export class BaileysStartupService extends ChannelStartupService {
         this.syncChatwootLostMessages();
       }
 
-      this.sendDataWebhook(Events.CONNECTION_UPDATE, {
+      this.publishConnectionEvent(Events.CONNECTION_UPDATE, {
         instance: this.instance.name,
         wuid: this.instance.wuid,
         profileName: await this.getProfileName(),
@@ -613,7 +959,15 @@ export class BaileysStartupService extends ChannelStartupService {
     }
 
     if (connection === 'connecting') {
-      this.sendDataWebhook(Events.CONNECTION_UPDATE, { instance: this.instance.name, ...this.stateConnection });
+      const close = this.reconnectClose;
+      this.reconnectClose = null;
+      this.publishConnectionEvent(Events.CONNECTION_UPDATE, {
+        instance: this.instance.name,
+        ...this.stateConnection,
+        ...close,
+        // The slow retry of a parked session keeps it marked as parked until it opens.
+        ...(this.parked ? { parked: true } : {}),
+      });
     }
   }
 
@@ -686,164 +1040,203 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private async createClient(number?: string): Promise<WASocket> {
-    this.instance.authState = await this.defineAuthState();
+    await this.retireSession(new Error('Session replaced'));
+    const scope: SessionScope = { active: true, writes: Promise.resolve() };
+    try {
+      const auth = this.scopeAuthState(await this.defineAuthState(), scope);
+      this.sessionScope = scope;
+      this.instance.authState = auth;
+      this.isDeleting = false;
 
-    if (number) {
-      this.phoneNumber = number;
-      this.logger.info(`Phone number: ${number}`);
-    }
-
-    // Fetch latest WhatsApp Web version automatically
-    const baileysVersion = await fetchLatestWaWebVersion({}, this.cache);
-    const version = baileysVersion.version;
-
-    const log = `Baileys version: ${version.join('.')}`;
-    this.logger.info(log);
-
-    const error = baileysVersion?.error ?? null;
-    if (error) {
-      this.logger.error(`Fetch latest WaWeb version error: ${JSON.stringify({ error })}`);
-    }
-
-    this.logger.info(`Group Ignore: ${this.localSettings.groupsIgnore}`);
-
-    let options;
-
-    if (this.localProxy?.enabled) {
-      this.logger.verbose('Proxy enabled');
-
-      if (this.localProxy?.host?.includes('proxyscrape')) {
-        try {
-          const response = await axios.get(this.localProxy?.host);
-          const text = response.data;
-          const proxyUrls = text.split('\r\n');
-          const rand = Math.floor(Math.random() * Math.floor(proxyUrls.length));
-          const proxyUrl = 'http://' + proxyUrls[rand];
-          this.logger.info('Proxy url: ' + proxyUrl);
-          options = { agent: makeProxyAgent(proxyUrl), fetchAgent: makeProxyAgentUndici(proxyUrl) };
-        } catch (error) {
-          this.logger.error(error);
-        }
-      } else {
-        options = {
-          agent: makeProxyAgent({
-            host: this.localProxy.host,
-            port: this.localProxy.port,
-            protocol: this.localProxy.protocol,
-            username: this.localProxy.username,
-            password: this.localProxy.password,
-          }),
-          fetchAgent: makeProxyAgentUndici({
-            host: this.localProxy.host,
-            port: this.localProxy.port,
-            protocol: this.localProxy.protocol,
-            username: this.localProxy.username,
-            password: this.localProxy.password,
-          }),
-        };
+      if (number) {
+        this.phoneNumber = number;
+        this.logger.info(`Phone number: ${number}`);
       }
-    }
 
-    const socketConfig: UserFacingSocketConfig = {
-      ...options,
-      version,
-      logger: P({ level: this.logBaileys }),
-      printQRInTerminal: false,
-      auth: {
-        creds: this.instance.authState.state.creds,
-        keys: makeCacheableSignalKeyStore(this.instance.authState.state.keys, P({ level: 'error' }) as any),
-      },
-      msgRetryCounterCache: this.msgRetryCounterCache,
-      generateHighQualityLinkPreview: true,
-      getMessage: async (key) => (await this.getMessage(key)) as Promise<proto.IMessage>,
-      // Removido browserOptions para usar Multi-Device nativo (não WebClient)
-      markOnlineOnConnect: this.localSettings.alwaysOnline,
-      retryRequestDelayMs: 350,
-      maxMsgRetryCount: 4,
-      fireInitQueries: true,
-      connectTimeoutMs: 30_000,
-      keepAliveIntervalMs: 30_000,
-      qrTimeout: 45_000,
-      emitOwnEvents: false,
-      shouldIgnoreJid: (jid) => {
-        if (this.localSettings.syncFullHistory && isJidGroup(jid)) {
-          return false;
+      // Fetch latest WhatsApp Web version automatically
+      const baileysVersion = await fetchLatestWaWebVersion({}, this.cache);
+      const version = baileysVersion.version;
+
+      const log = `Baileys version: ${version.join('.')}`;
+      this.logger.info(log);
+
+      const error = baileysVersion?.error ?? null;
+      if (error) {
+        this.logger.error(`Fetch latest WaWeb version error: ${JSON.stringify({ error })}`);
+      }
+
+      this.logger.info(`Group Ignore: ${this.localSettings.groupsIgnore}`);
+
+      let options;
+
+      if (this.localProxy?.enabled) {
+        this.logger.verbose('Proxy enabled');
+
+        if (this.localProxy?.host?.includes('proxyscrape')) {
+          try {
+            const response = await axios.get(this.localProxy?.host);
+            const text = response.data;
+            const proxyUrls = text.split('\r\n');
+            const rand = Math.floor(Math.random() * Math.floor(proxyUrls.length));
+            const proxyUrl = 'http://' + proxyUrls[rand];
+            this.logger.info('Proxy url: ' + proxyUrl);
+            options = { agent: makeProxyAgent(proxyUrl), fetchAgent: makeProxyAgent(proxyUrl) };
+          } catch (error) {
+            this.logger.error(error);
+          }
+        } else {
+          options = {
+            agent: makeProxyAgent({
+              host: this.localProxy.host,
+              port: this.localProxy.port,
+              protocol: this.localProxy.protocol,
+              username: this.localProxy.username,
+              password: this.localProxy.password,
+            }),
+            fetchAgent: makeProxyAgent({
+              host: this.localProxy.host,
+              port: this.localProxy.port,
+              protocol: this.localProxy.protocol,
+              username: this.localProxy.username,
+              password: this.localProxy.password,
+            }),
+          };
         }
+      }
 
-        const isGroupJid = this.localSettings.groupsIgnore && isJidGroup(jid);
-        const isBroadcast = !this.localSettings.readStatus && isJidBroadcast(jid);
-        const isNewsletter = isJidNewsletter(jid);
+      const socketConfig: UserFacingSocketConfig = {
+        ...options,
+        version,
+        logger: P({ level: this.logBaileys }),
+        printQRInTerminal: false,
+        auth: {
+          creds: this.instance.authState.state.creds,
+          keys: makeCacheableSignalKeyStore(this.instance.authState.state.keys, P({ level: 'error' }) as any),
+        },
+        msgRetryCounterCache: this.msgRetryCounterCache,
+        generateHighQualityLinkPreview: true,
+        getMessage: async (key) => (await this.getMessage(key)) as Promise<proto.IMessage>,
+        // Removido browserOptions para usar Multi-Device nativo (não WebClient)
+        markOnlineOnConnect: this.localSettings.alwaysOnline,
+        retryRequestDelayMs: 350,
+        maxMsgRetryCount: 4,
+        fireInitQueries: true,
+        connectTimeoutMs: 30_000,
+        keepAliveIntervalMs: 30_000,
+        qrTimeout: 45_000,
+        emitOwnEvents: false,
+        shouldIgnoreJid: (jid) => {
+          if (this.localSettings.syncFullHistory && isJidGroup(jid)) {
+            return false;
+          }
 
-        return isGroupJid || isBroadcast || isNewsletter;
-      },
-      syncFullHistory: this.localSettings.syncFullHistory,
-      shouldSyncHistoryMessage: (msg: proto.Message.IHistorySyncNotification) => {
-        return this.historySyncNotification(msg);
-      },
-      cachedGroupMetadata: this.getGroupMetadataCache,
-      userDevicesCache: this.userDevicesCache,
-      transactionOpts: { maxCommitRetries: 10, delayBetweenTriesMs: 3000 },
-      patchMessageBeforeSending(message) {
-        normalizeListType(message.deviceSentMessage?.message?.listMessage);
-        normalizeListType(message.listMessage);
+          const isGroupJid = this.localSettings.groupsIgnore && isJidGroup(jid);
+          const isBroadcast = !this.localSettings.readStatus && isJidBroadcast(jid);
+          const isNewsletter = isJidNewsletter(jid);
 
-        return message;
-      },
-    };
+          return isGroupJid || isBroadcast || isNewsletter;
+        },
+        syncFullHistory: this.localSettings.syncFullHistory,
+        shouldSyncHistoryMessage: (msg: proto.Message.IHistorySyncNotification) => {
+          return this.historySyncNotification(msg);
+        },
+        cachedGroupMetadata: this.getGroupMetadataCache,
+        userDevicesCache: this.userDevicesCache,
+        transactionOpts: { maxCommitRetries: 10, delayBetweenTriesMs: 3000 },
+        patchMessageBeforeSending(message) {
+          normalizeListType(message.deviceSentMessage?.message?.listMessage);
+          normalizeListType(message.listMessage);
 
-    this.endSession = false;
+          return message;
+        },
+      };
 
-    this.client = makeWASocket(socketConfig);
+      this.endSession = false;
 
-    if (this.localSettings.wavoipToken && this.localSettings.wavoipToken.length > 0) {
-      useVoiceCallsBaileys(this.localSettings.wavoipToken, this.client, this.connectionStatus.state as any, true);
+      this.client = makeWASocket(socketConfig);
+
+      if (this.localSettings.wavoipToken && this.localSettings.wavoipToken.length > 0) {
+        useVoiceCallsBaileys(this.localSettings.wavoipToken, this.client, this.connectionStatus.state as any, true);
+      }
+
+      this.stateConnection = { state: 'connecting' };
+      this.eventHandler(scope, this.client, auth);
+
+      this.client.ws.on('CB:call', (packet) => {
+        if (!this.isCurrent(scope)) return;
+        const payload = { event: 'CB:call', packet: packet };
+        this.sendDataWebhook(Events.CALL, payload, true, ['websocket']);
+      });
+
+      this.client.ws.on('CB:ack,class:call', (packet) => {
+        if (!this.isCurrent(scope)) return;
+        const payload = { event: 'CB:ack,class:call', packet: packet };
+        this.sendDataWebhook(Events.CALL, payload, true, ['websocket']);
+      });
+
+      this.phoneNumber = number;
+
+      return this.client;
+    } catch (error) {
+      scope.active = false;
+      this.stateConnection = { state: 'close' };
+      if (this.sessionScope === scope) this.client?.end(new Error('Session creation failed'));
+      throw error;
     }
-
-    this.eventHandler();
-
-    this.client.ws.on('CB:call', (packet) => {
-      console.log('CB:call', packet);
-      const payload = { event: 'CB:call', packet: packet };
-      this.sendDataWebhook(Events.CALL, payload, true, ['websocket']);
-    });
-
-    this.client.ws.on('CB:ack,class:call', (packet) => {
-      console.log('CB:ack,class:call', packet);
-      const payload = { event: 'CB:ack,class:call', packet: packet };
-      this.sendDataWebhook(Events.CALL, payload, true, ['websocket']);
-    });
-
-    this.phoneNumber = number;
-
-    return this.client;
   }
 
   public async connectToWhatsapp(number?: string): Promise<WASocket> {
-    try {
-      this.loadChatwoot();
-      this.loadSettings();
-      this.loadWebhook();
-      this.loadProxy();
+    return this.openSession(number, true);
+  }
 
-      // Remontar o messageProcessor para garantir que está funcionando após reconexão
-      this.messageProcessor.mount({
-        onMessageReceive: this.messageHandle['messages.upsert'].bind(this),
-      });
-
-      return await this.createClient(number);
-    } catch (error) {
-      this.logger.error(error);
-      throw new InternalServerErrorException(error?.toString());
+  // The boot of the process connects its sessions through the gate's line: each waits for its
+  // slot before it holds its lifecycle, so a request for the session meanwhile is answered.
+  public async connectOnBoot(token?: symbol): Promise<void> {
+    while (!this.pause && token === this.resumePending) {
+      const { admitted, wait } = tunnelGate.admit(this.instance.name, 'boot');
+      if (admitted) {
+        await this.openSession(undefined, false, token);
+        return;
+      }
+      await delay(wait);
     }
   }
 
+  private async openSession(number: string | undefined, requested: boolean, token?: symbol): Promise<WASocket> {
+    return this.enqueueLifecycle(async () => {
+      if (this.pause || this.parked || token !== this.resumePending) {
+        if (requested) throw new Error('Session held');
+        return;
+      }
+      this.resumePending = undefined;
+      if (this.sessionScope?.active && this.stateConnection.state !== 'close') {
+        await this.sessionScope.writes;
+        return this.client;
+      }
+      await this.loadChatwoot();
+      await this.loadSettings();
+      await this.loadWebhook();
+      await this.loadProxy();
+      this.messageProcessor.mount({
+        onMessageReceive: this.messageHandle['messages.upsert'].bind(this),
+      });
+      const wait = requested ? this.requestTunnel() : 0;
+      // An ordinary request resets the delay, not evidence of proxy failures.
+      this.reconnectAttempts = 0;
+      this.stateConnection = { state: 'connecting' };
+      if (wait > 0) await delay(wait);
+      return this.createClient(number);
+    });
+  }
+
   public async reloadConnection(): Promise<WASocket> {
-    try {
-      return await this.createClient(this.phoneNumber);
-    } catch (error) {
-      this.logger.error(error);
-      throw new InternalServerErrorException(error?.toString());
-    }
+    return this.enqueueLifecycle(async () => {
+      if (this.pause || this.parked || this.resumePending) throw new Error('Session held');
+      const wait = this.requestTunnel();
+      this.reconnectAttempts = 0;
+      if (wait > 0) await delay(wait);
+      return this.createClient(this.phoneNumber);
+    });
   }
 
   private readonly chatHandle = {
@@ -1048,9 +1441,6 @@ export class BaileysStartupService extends ChannelStartupService {
 
         this.historySyncLastProgress = normalizedProgress;
 
-        if (syncType === proto.HistorySync.HistorySyncType.ON_DEMAND) {
-          console.log('received on-demand history sync, messages=', messages);
-        }
         console.log(
           `recv ${chats.length} chats, ${contacts.length} contacts, ${messages.length} msgs (is latest: ${isLatest}, progress: ${progress}%), type: ${syncType}`,
         );
@@ -1269,7 +1659,7 @@ export class BaileysStartupService extends ChannelStartupService {
               ].some((err) => param?.includes?.(err)),
             )
           ) {
-            this.logger.warn(`Message ignored with messageStubParameters: ${JSON.stringify(received, null, 2)}`);
+            this.logger.warn(`Message ignored with messageStubParameters: ${received.key?.id} ${received.messageStubParameters}`);
             continue;
           }
           if (received.message?.conversation || received.message?.extendedTextMessage?.text) {
@@ -1280,7 +1670,7 @@ export class BaileysStartupService extends ChannelStartupService {
 
               console.log('requested placeholder resync, id=', messageId);
             } else if (requestId) {
-              console.log('Message received from phone, id=', requestId, received);
+              console.log('Message received from phone, id=', requestId);
             }
 
             if (text == 'onDemandHistSync') {
@@ -1655,7 +2045,6 @@ export class BaileysStartupService extends ChannelStartupService {
 
             messageRaw.key.addressingMode = 'pn';
           }
-          console.log(messageRaw);
 
           this.sendDataWebhook(Events.MESSAGES_UPSERT, messageRaw);
 
@@ -1915,7 +2304,19 @@ export class BaileysStartupService extends ChannelStartupService {
             }
           }
 
-          this.sendDataWebhook(Events.MESSAGES_UPDATE, message);
+          const errors =
+            status[update.status] === 'ERROR'
+              ? (update.messageStubParameters ?? []).flatMap((parameter) => {
+                  if (!/^\d+$/.test(parameter)) return [];
+                  const code = Number(parameter);
+                  return Number.isSafeInteger(code) && code > 0 && code <= 2147483647 ? [{ code }] : [];
+                })
+              : [];
+
+          this.sendDataWebhook(Events.MESSAGES_UPDATE, {
+            ...message,
+            ...(errors.length > 0 ? { errors } : {}),
+          });
 
           if (this.configService.get<Database>('DATABASE').SAVE_DATA.MESSAGE_UPDATE) {
             // eslint-disable-next-line @typescript-eslint/no-unused-vars
@@ -2088,11 +2489,16 @@ export class BaileysStartupService extends ChannelStartupService {
     },
   };
 
-  private eventHandler() {
-    this.client.ev.process(async (events) => {
-      this.eventProcessingQueue = this.eventProcessingQueue.then(async () => {
+  private eventHandler(
+    scope: SessionScope,
+    client: WASocket,
+    auth: Awaited<ReturnType<BaileysStartupService['defineAuthState']>>,
+  ) {
+    client.ev.process(async (events) => {
+      if (!this.isCurrent(scope)) return;
+      await this.enqueueLifecycle(async () => {
         try {
-          if (!this.endSession) {
+          if (this.isCurrent(scope) && !this.endSession) {
             const database = this.configService.get<Database>('DATABASE');
             const settings = await this.findSettings();
 
@@ -2116,12 +2522,14 @@ export class BaileysStartupService extends ChannelStartupService {
             }
 
             if (events['connection.update']) {
-              this.connectionUpdate(events['connection.update']);
+              await this.connectionUpdate(events['connection.update'], scope);
             }
 
             if (events['creds.update']) {
-              this.instance.authState.saveCreds();
+              await auth.saveCreds();
             }
+
+            if (!this.isCurrent(scope)) return;
 
             if (events['messaging-history.set']) {
               const payload = events['messaging-history.set'];
@@ -4073,6 +4481,17 @@ export class BaileysStartupService extends ChannelStartupService {
         // Try to get from cache first (works for all: normal and LID)
         const cached = cachedNumbers.find((cached) => cached.jidOptions.includes(user.jid.replace('+', '')));
 
+        // An explicitly addressed LID must not be rewritten by a cached phone alias.
+        if (user.jid.includes('@lid')) {
+          return new OnWhatsAppDto(
+            user.jid,
+            true,
+            user.number,
+            contacts.find((c) => c.remoteJid === user.jid)?.pushName,
+            'lid',
+          );
+        }
+
         if (cached) {
           this.logger.verbose(`Number ${user.number} found in cache`);
           return new OnWhatsAppDto(
@@ -4081,17 +4500,6 @@ export class BaileysStartupService extends ChannelStartupService {
             user.number,
             contacts.find((c) => c.remoteJid === cached.remoteJid)?.pushName,
             cached.lid || (cached.remoteJid.includes('@lid') ? 'lid' : undefined),
-          );
-        }
-
-        // If it's a LID number and not in cache, consider it valid
-        if (user.jid.includes('@lid')) {
-          return new OnWhatsAppDto(
-            user.jid,
-            true,
-            user.number,
-            contacts.find((c) => c.remoteJid === user.jid)?.pushName,
-            'lid',
           );
         }
 
@@ -5473,7 +5881,6 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   public async baileysSendNode(stanza: any) {
-    console.log('stanza', JSON.stringify(stanza));
     const response = await this.client.sendNode(stanza);
 
     return response;
@@ -5628,6 +6035,18 @@ export class BaileysStartupService extends ChannelStartupService {
 
   public async fetchMessages(query: Query<Message>) {
     const keyFilters = query?.where?.key as ExtendedIMessageKey;
+    const remoteJids = [keyFilters?.remoteJid, keyFilters?.remoteJidAlt].filter(
+      (jid): jid is string => typeof jid === 'string' && jid.length > 0,
+    );
+    // Match only identities explicitly present on each stored message.
+    const remoteJidFilter = remoteJids.length
+      ? {
+          OR: remoteJids.flatMap((jid) => [
+            { key: { path: ['remoteJid'], equals: jid } },
+            { key: { path: ['remoteJidAlt'], equals: jid } },
+          ]),
+        }
+      : {};
 
     const timestampFilter = {};
     if (query?.where?.messageTimestamp) {
@@ -5650,12 +6069,7 @@ export class BaileysStartupService extends ChannelStartupService {
           keyFilters?.id ? { key: { path: ['id'], equals: keyFilters?.id } } : {},
           keyFilters?.fromMe ? { key: { path: ['fromMe'], equals: keyFilters?.fromMe } } : {},
           keyFilters?.participant ? { key: { path: ['participant'], equals: keyFilters?.participant } } : {},
-          {
-            OR: [
-              keyFilters?.remoteJid ? { key: { path: ['remoteJid'], equals: keyFilters?.remoteJid } } : {},
-              keyFilters?.remoteJidAlt ? { key: { path: ['remoteJidAlt'], equals: keyFilters?.remoteJidAlt } } : {},
-            ],
-          },
+          remoteJidFilter,
         ],
       },
     });
@@ -5679,12 +6093,7 @@ export class BaileysStartupService extends ChannelStartupService {
           keyFilters?.id ? { key: { path: ['id'], equals: keyFilters?.id } } : {},
           keyFilters?.fromMe ? { key: { path: ['fromMe'], equals: keyFilters?.fromMe } } : {},
           keyFilters?.participant ? { key: { path: ['participant'], equals: keyFilters?.participant } } : {},
-          {
-            OR: [
-              keyFilters?.remoteJid ? { key: { path: ['remoteJid'], equals: keyFilters?.remoteJid } } : {},
-              keyFilters?.remoteJidAlt ? { key: { path: ['remoteJidAlt'], equals: keyFilters?.remoteJidAlt } } : {},
-            ],
-          },
+          remoteJidFilter,
         ],
       },
       orderBy: { messageTimestamp: 'desc' },

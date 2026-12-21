@@ -56,6 +56,20 @@ enum Background {
   VERBOSE = '\x1b[47m',
 }
 
+// Event payloads and error webhooks carry API keys (`apikey`, `api_key`): the instance token
+// or the global key. A log entry keeps every other field, never those.
+export function withoutApiKeys(value: unknown, depth = 0): unknown {
+  if (Array.isArray(value)) return depth > 4 ? value : value.map((item) => withoutApiKeys(item, depth + 1));
+  if (value === null || typeof value !== 'object' || depth > 4) return value;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return value;
+  return Object.fromEntries(
+    Object.entries(value).flatMap(([key, item]) =>
+      key.replace(/[-_]/g, '').toLowerCase() === 'apikey' ? [] : [[key, withoutApiKeys(item, depth + 1)]],
+    ),
+  );
+}
+
 export class Logger {
   private readonly configService = configService;
   private context: string;
@@ -74,7 +88,8 @@ export class Logger {
     this.instance = value;
   }
 
-  private console(value: any, type: Type) {
+  private console(entry: unknown, type: Type) {
+    const value = withoutApiKeys(entry);
     const types: Type[] = [];
 
     this.configService.get<Log>('LOG').LEVEL.forEach((level) => types.push(Type[level]));

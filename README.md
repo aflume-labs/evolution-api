@@ -1,3 +1,47 @@
+# Aflume Labs fork of Evolution API
+
+An independently maintained, unofficial build based on
+[Evolution API 2.4.0-rc2](https://github.com/evolution-foundation/evolution-api/tree/5624bdaea81c58e4db60fe2a3a8de7c48bba1e60).
+The `aflume` branch contains our changes. Evolution Foundation does not sponsor or endorse this fork.
+
+## What changes in this build
+
+- Baileys 7.0.0-rc14, explicit LID resolution, media uploads through the configured proxy and numeric delivery errors in webhooks.
+- Bounded reconnects with backoff and jitter. Transient disconnects retain credentials. A persisted pause survives container replacement.
+- Redaction of API keys from webhook logs. The Manager serves the original Evolution brand assets locally.
+- PostgreSQL migrations and optional provisioning of an existing registered license from runtime configuration.
+
+## Build and verify
+
+From a clean checkout with Docker running, build and test the same Linux AMD64 image locally.
+
+```sh
+export EVOLUTION_VALIDATION_IMAGE=evolution-local:check
+docker build --platform linux/amd64 -t "$EVOLUTION_VALIDATION_IMAGE" .
+bash validation/verify.sh
+```
+
+The smoke tests use temporary PostgreSQL and Redis containers on an internal network.
+They check the license gate, HTTP authentication, Manager assets, number resolution and session pause and resume across container replacement.
+The synthetic fixtures are for offline tests only. Register your own instance as described under License Activation below.
+
+## Releases
+
+[GitHub Actions](https://github.com/aflume-labs/evolution-api/actions/workflows/publish.yml) builds on GitHub-hosted runners on changes to `aflume` or manual dispatch.
+Only an image that passes verification is pushed to `ghcr.io/aflume-labs/evolution-api:sha-<full-commit>`.
+Use the immutable `ghcr.io/aflume-labs/evolution-api@sha256:…` reference from the job summary for deployment.
+This workflow has no deployment credentials.
+
+The image requires PostgreSQL, `DATABASE_CONNECTION_URI` and a unique `AUTHENTICATION_API_KEY` at runtime.
+Keep secrets outside source control. Back up your database before upgrading. Startup applies pending PostgreSQL migrations.
+Keep the Evolution API attribution visible to administrators and follow the [license](LICENSE), [notice](NOTICE) and [trademark policy](TRADEMARKS.md).
+
+## Upstream documentation
+
+The original documentation below describes upstream releases and installation options. For this fork use the image and build instructions above.
+
+---
+
 <p align="center">
   <a href="https://evolutionfoundation.com.br">
     <img src="./public/hover-evolution.png" alt="Evolution Foundation" />

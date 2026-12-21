@@ -10,6 +10,8 @@ import { Events, Integration, wa } from '@api/types/wa.types';
 import { Auth, Chatwoot, ConfigService, HttpServer, WaBusiness } from '@config/env.config';
 import { Logger } from '@config/logger.config';
 import { BadRequestException, InternalServerErrorException, UnauthorizedException } from '@exceptions';
+import { readReachoutStatus } from '@utils/readReachoutStatus';
+import { TunnelBusyError, tunnelsBusy } from '@utils/reconnectPolicy';
 import { delay } from 'baileys';
 import { isArray, isURL } from 'class-validator';
 import EventEmitter2 from 'eventemitter2';
@@ -312,6 +314,25 @@ export class InstanceController {
     }
   }
 
+  public async controlSessions(action: 'pause' | 'resume', key: string, names: unknown, reason: unknown) {
+    if (key !== this.configService.get<Auth>('AUTHENTICATION').API_KEY.KEY) throw new UnauthorizedException();
+    if (reason !== 'route_parked' && reason !== 'proxy_outage_paused') throw new BadRequestException('Invalid reason');
+    if (!Array.isArray(names) || !names.length || names.length > 250 || new Set(names).size !== names.length ||
+        names.some((name) => typeof name !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name))) {
+      throw new BadRequestException('Expected 1 to 250 distinct instance names');
+    }
+    return Promise.all(names.map(async (instanceName: string) => {
+      const instance = this.waMonitor.waInstances[instanceName];
+      if (!instance?.controlSession) return { instanceName, status: 'missing' };
+      try {
+        return { instanceName, ...await instance.controlSession(action, reason) };
+      } catch {
+        this.logger.error({ message: 'Session command failed', action, instanceName });
+        return { instanceName, status: 'failed' };
+      }
+    }));
+  }
+
   public async connectToWhatsapp({ instanceName, number = null }: InstanceDto) {
     try {
       const instance = this.waMonitor.waInstances[instanceName];
@@ -344,6 +365,7 @@ export class InstanceController {
         qrcode: instance?.qrCode,
       };
     } catch (error) {
+      if (error instanceof TunnelBusyError) return tunnelsBusy(error);
       this.logger.error(error);
       return { error: true, message: error.toString() };
     }
@@ -379,9 +401,8 @@ export class InstanceController {
       if (state === 'open' || state === 'connecting') {
         if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED) instance.clearCacheChatwoot();
 
-        instance.client?.ws?.close();
-        instance.client?.end(new Error('restart'));
-        return await this.connectToWhatsapp({ instanceName });
+        await instance.reloadConnection();
+        return this.connectionState({ instanceName });
       }
 
       return {
@@ -391,6 +412,7 @@ export class InstanceController {
         },
       };
     } catch (error) {
+      if (error instanceof TunnelBusyError) return tunnelsBusy(error);
       this.logger.error(error);
       return { error: true, message: error.toString() };
     }
@@ -402,6 +424,15 @@ export class InstanceController {
         instanceName: instanceName,
         state: this.waMonitor.waInstances[instanceName]?.connectionStatus?.state,
       },
+    };
+  }
+
+  public async reachoutStatus({ instanceName }: InstanceDto) {
+    const instance = this.waMonitor.waInstances[instanceName];
+    const state = instance?.connectionStatus?.state;
+    return {
+      instance: { instanceName, state: state ?? 'unknown' },
+      reachout: await readReachoutStatus(instance?.client, state === 'open'),
     };
   }
 
